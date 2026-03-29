@@ -1,0 +1,1237 @@
+-- LC - Light Control
+-- Control your lights with ease
+-- Set up different turn on / off cycles and choose from different configs/modes you can use
+-- Set up up to 30 groups of lights which can, depending on the order, be turned on/off at will or with sensors or a timer
+-- Additional mode for Spotlights: Sweep horizontal or vertical
+
+
+local surfaces = {
+    main = ss.ui.surface("main"),
+    settings = ss.ui.surface("settings"),
+}
+
+local s = surfaces.main
+local view = "main"
+local screen = s:size()
+local W = screen.w
+local H = screen.h
+local tick = 0
+local elapsed = 0
+
+-- =============== CONSTANTS ===============
+local LT              = ic.enums.LogicType
+local LST             = ic.enums.LogicSlotType
+local LBM             = ic.enums.LogicBatchMethod
+local hash            = ic.hash
+local batch_read      = ic.batch_read
+local batch_write     = ic.batch_write
+local batch_read_name      = ic.batch_read_name
+local batch_write_name     = ic.batch_write_name
+
+-- =============== Memory mapping ===============
+
+local MEM_LIGHT_BASE = 10
+local MEM_OCCUPANCY_PREFAB = 70
+local MEM_OCCUPANCY_NAMEHASH = 71
+local MEM_LIGHT_DELAY_ON = 72
+local MEM_LIGHT_DELAY_OFF = 73
+local MEM_LIGHT_ROW_DELAY = 74
+local MEM_LIGHT_MODE_ON = 75
+local MEM_LIGHT_THROTTLE = 76
+local MEM_LIGHT_MODE_OFF = 77
+local MEM_GLOBAL_MODE    = 78 -- 0: OFF, 1: ON, 2: AUTO
+local MEM_SPOT_ENABLED   = 79 -- 0: OFF, 1: ON
+-- Spotlight Set 1 (80-86)
+local MEM_SPOT1_P        = 80
+local MEM_SPOT1_N        = 81
+local MEM_SPOT1_MODE     = 82 -- 0:H, 1:V
+local MEM_SPOT1_H_FROM   = 83
+local MEM_SPOT1_H_TO     = 84
+local MEM_SPOT1_V_FROM   = 85
+local MEM_SPOT1_V_TO     = 86
+-- Set 2 (87-93)
+local MEM_SPOT2_P        = 87
+local MEM_SPOT2_N        = 88
+local MEM_SPOT2_MODE     = 89 -- 0:H, 1:V
+local MEM_SPOT2_H_FROM   = 90
+local MEM_SPOT2_H_TO     = 91
+local MEM_SPOT2_V_FROM   = 92
+local MEM_SPOT2_V_TO     = 93
+-- Misc Spotlight settings
+local MEM_SPOT1_SPEED    = 94
+local MEM_SPOT2_SPEED    = 95
+-- Light Timer (96-97)
+local MEM_TIMER_ON_SEC   = 96
+local MEM_TIMER_OFF_SEC  = 97
+-- Spotlight Sync Mode
+local MEM_SPOT_SYNC_MODE = 98 -- 0:Indep, 1:Sequenced
+local MEM_TIME_OFFSET_H  = 99
+
+local light_prefabs = {
+    [hash("StructureSpotlight")] = true,
+    [hash("StructureWallLight")] = true,
+    [hash("StructureDiode")] = true,
+    [hash("StructureLightLong")] = true,
+    [hash("StructureLightLongAngled")] = true,
+    [hash("StructureLightLongWide")] = true,
+    [hash("StructureDiodeSlide")] = true,
+    [hash("StructureWallLightBattery")] = true,
+    [hash("StructureLightRound")] = true,
+    [hash("StructureLightRoundAngled")] = true,
+    [hash("StructureLightRoundSmall")] = true,
+    [hash("StructureGlowLight")] = true,
+    [hash("StructureGlowLight2")] = true,
+    [hash("StructureGlowLightSmall")] = true,
+    [hash("StructureGrowLight")] = true,
+    [hash("StructureGrowlightLarge")] = true,
+    [hash("StructureFlashingLight")] = true,
+}
+
+local occupancy_sensor_prefabs = {
+    [hash("StructureOccupancySensor")] = true,
+    [hash("StructureProximitySensor")] = true,
+}
+
+local function device_list_safe()
+    local ok, devices = pcall(device_list)
+    if not ok or type(devices) ~= "table" then return {} end
+    return devices
+end
+
+local settings_dropdown_selected = {
+    sensor = 0,
+    lights = 0,
+}
+
+local settings_dropdown_open = {
+    sensor = "false",
+    lights = "false",
+    occupancy = "false",
+    mode_on = "false",
+    mode_off = "false",
+    spot1 = "false",
+    spot1m = "false",
+    spot2 = "false",
+    spot2m = "false",
+}
+
+for i = 1, 30 do settings_dropdown_open["light" .. i] = "false" end
+
+local cached_occ_dropdowns = { opts = { "Select" }, cands = {} }
+local cached_spot_dropdowns = { opts = { "Select" }, cands = {} }
+local cached_light_dropdowns = {}
+for i = 1, 30 do cached_light_dropdowns[i] = { opts = { "Select" }, cands = {} } end
+
+local settings_active_tab = "light_config"
+-- =============== MEM Functions ===============
+local function write(address, value)
+    mem_write(address, value)
+end
+
+local function read(address)
+    return mem_read(address) or 0
+end
+
+local function selected_prefab(mem_slot)
+    local prefab = tonumber(read(mem_slot)) or 0
+    if prefab == 0 then return nil end
+    return prefab
+end
+
+local function selected_namehash(mem_slot)
+    local namehash = tonumber(read(mem_slot)) or 0
+    if namehash == 0 then return nil end
+    return namehash
+end
+
+local function selected_hash_pair(prefab_mem_slot, namehash_mem_slot)
+    local prefab = selected_prefab(prefab_mem_slot)
+    local namehash = selected_namehash(namehash_mem_slot)
+    if prefab == nil or namehash == nil then return nil, nil end
+    return prefab, namehash
+end
+
+local function has_hash_pair(prefab, namehash)
+    return (tonumber(prefab) or 0) ~= 0 and (tonumber(namehash) or 0) ~= 0
+end
+
+local function set_named_on(prefab, namehash, value)
+    if not has_hash_pair(prefab, namehash) then return false end
+    if batch_write_name then
+        batch_write_name(prefab, namehash, LT.On, value)
+    elseif batch_write then
+        batch_write(prefab, LT.On, value)
+    end
+    return true
+end
+
+local needs_config_update = true
+
+local function seconds_from_hm(h, m) return (h * 3600) + (m * 60) end
+local function hhmm_from_seconds(total_sec)
+    local h = math.floor(total_sec / 3600)
+    local m = math.floor((total_sec % 3600) / 60)
+    return h, m
+end
+local function seconds_to_hhmm(total_sec)
+    local h, m = hhmm_from_seconds(total_sec)
+    return string.format("%02d:%02d", h, m)
+end
+local function adjust_seconds_wrapped(current_sec, delta_sec)
+    local v = (current_sec + delta_sec) % 86400
+    if v < 0 then v = v + 86400 end
+    return v
+end
+local function time_in_window(now_sec, start_sec, stop_sec)
+    if start_sec == stop_sec then return true end
+    if start_sec < stop_sec then return now_sec >= start_sec and now_sec < stop_sec end
+    return now_sec >= start_sec or now_sec < stop_sec
+end
+
+local function get_planetary_seconds()
+    local base_sec = math.floor(util.time_of_day() * 86400)
+    local offset_sec = (read(MEM_TIME_OFFSET_H) or 0) * 3600
+    local adjusted = (base_sec + offset_sec) % 86400
+    if adjusted < 0 then adjusted = adjusted + 86400 end
+    return adjusted
+end
+
+local cached_light_dropdowns = {}
+local cached_occ_dropdowns = { opts = { "Select" }, cands = {} }
+local light_config_cache = {
+    occ_p = nil, occ_n = nil,
+    delay_on = 5, delay_off = 5, row_delay = 2,
+    mode_on = 1, mode_off = 2,
+    time_offset_h = 0,
+    lights = {}
+}
+
+function refresh_config()
+    local p, n = selected_hash_pair(MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)
+    light_config_cache.occ_p = p
+    light_config_cache.occ_n = n
+    light_config_cache.delay_on = read(MEM_LIGHT_DELAY_ON)
+    light_config_cache.delay_off = read(MEM_LIGHT_DELAY_OFF)
+    light_config_cache.row_delay = read(MEM_LIGHT_ROW_DELAY)
+    light_config_cache.mode_on = read(MEM_LIGHT_MODE_ON)
+    light_config_cache.global_mode = read(MEM_GLOBAL_MODE)
+    light_config_cache.spot_enabled = read(MEM_SPOT_ENABLED)
+    local t_on = read(MEM_TIMER_ON_SEC)
+    local t_off = read(MEM_TIMER_OFF_SEC)
+    if t_on == 0 and t_off == 0 then
+        t_on = 25200  -- 07:00
+        t_off = 68400 -- 19:00
+        write(MEM_TIMER_ON_SEC, t_on)
+        write(MEM_TIMER_OFF_SEC, t_off)
+    end
+    light_config_cache.timer_on = t_on
+    light_config_cache.timer_off = t_off
+    light_config_cache.spot_sync = read(MEM_SPOT_SYNC_MODE)
+    light_config_cache.time_offset_h = read(MEM_TIME_OFFSET_H)
+    
+    light_config_cache.spots = {
+        { p = read(MEM_SPOT1_P), n = read(MEM_SPOT1_N), mode = read(MEM_SPOT1_MODE), h_from = read(MEM_SPOT1_H_FROM), h_to = read(MEM_SPOT1_H_TO), v_from = read(MEM_SPOT1_V_FROM), v_to = read(MEM_SPOT1_V_TO), speed = math.max(0.1, read(MEM_SPOT1_SPEED)) },
+        { p = read(MEM_SPOT2_P), n = read(MEM_SPOT2_N), mode = read(MEM_SPOT2_MODE), h_from = read(MEM_SPOT2_H_FROM), h_to = read(MEM_SPOT2_H_TO), v_from = read(MEM_SPOT2_V_FROM), v_to = read(MEM_SPOT2_V_TO), speed = math.max(0.1, read(MEM_SPOT2_SPEED)) }
+    }
+    
+    light_config_cache.lights = {}
+    for i = 1, 30 do
+        local mp = MEM_LIGHT_BASE + (i - 1) * 2
+        local lp, ln = read(mp), read(mp + 1)
+        if has_hash_pair(lp, ln) then
+            table.insert(light_config_cache.lights, {idx = i, p = lp, n = ln})
+        end
+    end
+end
+
+function refresh_device_cache()
+    local all_devices = device_list_safe()
+    refresh_config()
+    cached_occ_dropdowns = { opts = { "Select" }, cands = {} }
+    cached_spot_dropdowns = { opts = { "Select" }, cands = {} }
+    
+    for i = 1, 30 do 
+        cached_light_dropdowns[i] = { opts = { "Select" }, cands = {} } 
+    end
+    
+    for _, dev in ipairs(all_devices) do
+        local ph = tonumber(dev.prefab_hash) or 0
+        local name = tostring(dev.display_name or "")
+        local clean_name = name:gsub("|", "/")
+        
+        if (light_prefabs or {})[ph] then
+            local matched = {}
+            for num_str in name:gmatch("(%d+)") do
+                local n = tonumber(num_str)
+                if n and n >= 1 and n <= 30 and not matched[n] then
+                    table.insert(cached_light_dropdowns[n].opts, clean_name)
+                    table.insert(cached_light_dropdowns[n].cands, dev)
+                    matched[n] = true
+                end
+            end
+        end
+        
+        if (occupancy_sensor_prefabs or {})[ph] then
+            table.insert(cached_occ_dropdowns.opts, clean_name)
+            table.insert(cached_occ_dropdowns.cands, dev)
+        end
+
+        if ph == hash("StructureSpotlight") then
+            table.insert(cached_spot_dropdowns.opts, clean_name)
+            table.insert(cached_spot_dropdowns.cands, dev)
+        end
+    end
+end
+
+
+
+
+
+
+local L_STATE = { SYNC = -1, IDLE = 0, WAIT_ON = 1, LIGHTING_ON = 2, ACTIVE = 3, WAIT_OFF = 4, LIGHTING_OFF = 5 }
+local light_auto = {
+    state = L_STATE.SYNC,
+    timer = 0,
+    sequence = {},
+    seq_index = 0,
+    last_debug_tick = 0,
+    last_reported_state = -1,
+    states = {} 
+}
+
+local currenttime = 0
+
+ui_needs_rebuild = {
+    main = true,
+    devices = true,
+    settings = true,
+}
+last_rendered_view = nil
+ui_handles = {
+    main = {},
+    devices = {},
+    settings = {},
+}
+
+function remember_ui_handle(view_name, id, handle)
+    if ui_handles[view_name] == nil then
+        ui_handles[view_name] = {}
+    end
+    ui_handles[view_name][id] = handle
+end
+
+function set_ui_props(view_name, id, props)
+    local bucket = ui_handles[view_name]
+    if bucket == nil then return end
+    local handle = bucket[id]
+    if handle == nil then return end
+    handle:set_props(props)
+end
+
+function set_ui_style(view_name, id, style)
+    local bucket = ui_handles[view_name]
+    if bucket == nil then return end
+    local handle = bucket[id]
+    if handle == nil then return end
+    handle:set_style(style)
+end
+
+
+-- =============== Logs & util functions ===============
+local function time()
+    gt = util.game_time()
+    gtH = math.floor(gt / 3600)
+    gtM = math.floor((gt % 3600) / 60)
+    gtS = math.floor(gt % 60)
+    return gtH, gtM, gtS
+end
+
+local function log_action(message)
+    local h, m, s = time()
+    local clean_msg = tostring(message or "nil"):sub(1, 120)
+    print(string.format("[%02d:%02d:%02d] %s", h, m, s, clean_msg))
+end
+
+function request_view(name)
+    local desired = name or "main"
+    if surfaces[desired] == nil then
+        desired = "main"
+    end
+    set_view(desired)
+end
+
+local function fmt(v, decimals)
+    if v == nil then return "--" end
+    decimals = decimals or 1
+    return string.format("%." .. decimals .. "f", v)
+end
+
+function serialize()
+    local state = {
+        view = view,
+    }
+
+    local ok, json = pcall(util.json.encode, state)
+    if not ok then
+        return nil
+    end
+
+    return json
+end
+
+function deserialize(blob)
+    if type(blob) ~= "string" or blob == "" then
+        return
+    end
+
+    local ok, decoded = pcall(util.json.decode, blob)
+    if not ok or type(decoded) ~= "table" then
+        return
+    end
+
+    if type(decoded.view) == "string" then view = decoded.view end
+
+    if type(set_view) == "function" then
+        pcall(function() set_view(view) end)
+    end
+end
+
+
+-- =============== Light Automation Logic ===============
+local function get_configured_light_indices()
+    local indices = {}
+    local found_str = ""
+    for i = 1, 30 do
+        local mem_p = MEM_LIGHT_BASE + (i - 1) * 2
+        local mem_n = mem_p + 1
+        local p = read(mem_p)
+        local n = read(mem_n)
+        if has_hash_pair(p, n) then
+            table.insert(indices, i)
+            found_str = found_str .. i .. " "
+        end
+    end
+    log_action("Lights: Found " .. #indices .. " configured slots: [ " .. found_str .. "]")
+    return indices
+end
+
+local function shuffle(t)
+    local n = #t
+    if n <= 1 then return t end
+    local tbl = {}
+    for i = 1, n do tbl[i] = t[i] end
+    local res = {}
+    while #tbl > 0 do
+        local idx = math.floor(math.random() * #tbl) + 1
+        table.insert(res, table.remove(tbl, idx))
+    end
+    return res
+end
+
+local function generate_light_sequence(mode, lights, target_state)
+    local modes = { "Random", "Ascending", "Descending", "Out-to-In", "In-to-Out", "Alternating", "Zig-Zag", "Block", "Stutter-Asc", "Stutter-Desc" }
+    local mode_name = modes[mode + 1] or "Unknown"
+    local seq = {}
+    
+    local temp = {}
+    local slot_map = {}
+    for _, l in ipairs(lights) do 
+        table.insert(temp, l) 
+        slot_map[l.idx] = l
+    end
+
+    if mode == 0 then
+        -- Random Shuffle: 1 light per step
+        while #temp > 0 do
+            table.insert(seq, { lights = { table.remove(temp, math.floor(math.random() * #temp) + 1) } })
+        end
+    elseif mode == 1 then
+        -- Ascending: 1 light per step
+        table.sort(temp, function(a, b) return a.idx < b.idx end)
+        for _, l in ipairs(temp) do table.insert(seq, { lights = {l} }) end
+    elseif mode == 2 then
+        -- Descending: 1 light per step
+        table.sort(temp, function(a, b) return a.idx > b.idx end)
+        for _, l in ipairs(temp) do table.insert(seq, { lights = {l} }) end
+    elseif mode == 3 then
+        -- Out-to-In: Symmetrical pairs (1/30, 2/29, ...)
+        for i = 1, 15 do
+            local step = { lights = {} }
+            if slot_map[i] then table.insert(step.lights, slot_map[i]) end
+            if slot_map[31 - i] then table.insert(step.lights, slot_map[31 - i]) end
+            if #step.lights > 0 then table.insert(seq, step) end
+        end
+    elseif mode == 4 then
+        -- In-to-Out: Symmetrical pairs (15/16, 14/17, ...)
+        for i = 15, 1, -1 do
+            local step = { lights = {} }
+            if slot_map[i] then table.insert(step.lights, slot_map[i]) end
+            if slot_map[31 - i] then table.insert(step.lights, slot_map[31 - i]) end
+            if #step.lights > 0 then table.insert(seq, step) end
+        end
+    elseif mode == 5 then
+        -- Alternating: All Odds then all Evens
+        local odds, evens = { lights = {} }, { lights = {} }
+        for i = 1, 30 do
+            if slot_map[i] then
+                if i % 2 ~= 0 then table.insert(odds.lights, slot_map[i])
+                else table.insert(evens.lights, slot_map[i]) end
+            end
+        end
+        if #odds.lights > 0 then table.insert(seq, odds) end
+        if #evens.lights > 0 then table.insert(seq, evens) end
+    elseif mode == 6 then
+        -- Zig-Zag: 1, 30, 2, 29...
+        for i = 1, 15 do
+            if slot_map[i] then table.insert(seq, { lights = {slot_map[i]} }) end
+            if slot_map[31 - i] then table.insert(seq, { lights = {slot_map[31 - i]} }) end
+        end
+    elseif mode == 7 then
+        -- Block (Groups of 4)
+        for i = 1, 32, 4 do
+            local step = { lights = {} }
+            for j = 0, 3 do
+                if slot_map[i + j] then table.insert(step.lights, slot_map[i + j]) end
+            end
+            if #step.lights > 0 then table.insert(seq, step) end
+        end
+    elseif mode == 8 or mode == 9 then
+        -- Stutter: Flicker (Target -> Opposite -> Target) for each light
+        local order = {}
+        for _, l in ipairs(temp) do table.insert(order, l) end
+        if mode == 8 then table.sort(order, function(a, b) return a.idx < b.idx end)
+        else table.sort(order, function(a, b) return a.idx > b.idx end) end
+
+        local opposite = (target_state == 1) and 0 or 1
+        for _, l in ipairs(order) do
+            -- Step 1: Flash to target (1 tick)
+            table.insert(seq, { lights = {l}, goal = target_state, wait = 1 })
+            -- Step 2: Flash to opposite (1 tick)
+            table.insert(seq, { lights = {l}, goal = opposite, wait = 1 })
+            -- Step 3: Final target (Normal Row Delay)
+            table.insert(seq, { lights = {l}, goal = target_state })
+        end
+    end
+    
+    local seq_str = ""
+    for _, step in ipairs(seq) do
+        local sub = ""
+        if step and step.lights then
+            for _, l in ipairs(step.lights) do sub = sub .. (l.idx or "?") .. "," end
+            seq_str = seq_str .. "[" .. sub:sub(1, -2) .. "]" .. (step.goal and "@" .. step.goal or "") .. " "
+        end
+        if #seq_str > 100 then break end
+    end
+    log_action("Seq (" .. (mode_name or "?") .. "): " .. seq_str)
+    return seq
+end
+
+
+
+local function set_light_state(light_obj, state)
+    if light_obj and light_obj.p and light_obj.n then
+        set_named_on(light_obj.p, light_obj.n, state)
+        light_auto.states[light_obj.idx] = state
+    end
+end
+
+local function run_light_automation()
+    local cfg = light_config_cache
+    if cfg.occ_p == nil or cfg.occ_n == nil then return end
+
+    if (light_auto.timer or 0) > 0 then
+        light_auto.timer = light_auto.timer - 1
+    end
+
+    local occ_p, occ_n = cfg.occ_p, cfg.occ_n
+    local raw_val = (occ_p ~= 0 and batch_read_name(occ_p, occ_n, LT.Activate, LBM.Average) or 0)
+    local sensor_occ = raw_val > 0
+    local timer_occ = false
+    
+    if cfg.global_mode == 3 then
+        local now_sec = get_planetary_seconds()
+        timer_occ = time_in_window(now_sec, cfg.timer_on, cfg.timer_off)
+    end
+
+    local effective_occ = false
+    if cfg.global_mode == 1 then effective_occ = true
+    elseif cfg.global_mode == 2 then effective_occ = sensor_occ
+    elseif cfg.global_mode == 3 then effective_occ = timer_occ
+    end
+
+    if light_auto.state ~= light_auto.last_reported_state or tick % 60 == 0 then
+        print(string.format("[DEBUG %d] S: %d | Occ: %s | Mode: %d | Raw: %.1f", 
+            tick, light_auto.state, effective_occ and "ON" or "OFF", cfg.global_mode, raw_val))
+        light_auto.last_reported_state = light_auto.state
+    end
+
+    local passes = 0
+    while passes < 50 do
+        passes = passes + 1
+        local acted = false
+        local can_switch = ((light_auto.timer or 0) <= 0)
+
+        if light_auto.state == L_STATE.SYNC then
+            if effective_occ then
+                light_auto.state = L_STATE.WAIT_ON
+                light_auto.timer = tonumber(cfg.delay_on) or 0
+                log_action("BOOT-SYNC -> Ensuring ON")
+            else
+                light_auto.state = L_STATE.WAIT_OFF
+                light_auto.timer = 1
+                log_action("BOOT-SYNC -> Ensuring OFF")
+            end
+            acted = true
+        elseif light_auto.state == L_STATE.IDLE then
+            if effective_occ then
+                light_auto.state = L_STATE.WAIT_ON
+                light_auto.timer = tonumber(cfg.delay_on) or 0
+                log_action("Transition -> WAIT_ON")
+                acted = true
+            end
+        elseif light_auto.state == L_STATE.WAIT_ON then
+            if not effective_occ then
+                light_auto.state = L_STATE.IDLE
+                log_action("Transition -> IDLE (Override/Lost)")
+                acted = true
+            elseif can_switch then
+                local target_lights = cfg.lights
+                if target_lights and #target_lights > 0 then
+                    light_auto.sequence = generate_light_sequence(cfg.mode_on, target_lights, 1)
+                    light_auto.seq_index = 1
+                    light_auto.timer = 0
+                    light_auto.state = L_STATE.LIGHTING_ON
+                    acted = true
+                else
+                    light_auto.state = L_STATE.ACTIVE
+                    acted = true
+                end
+            end
+        elseif light_auto.state == L_STATE.LIGHTING_ON then
+            if not effective_occ then
+                light_auto.state = L_STATE.WAIT_OFF
+                light_auto.timer = tonumber(cfg.delay_off) or 0
+                log_action("ABORT Seq (ON) -> WAIT_OFF")
+                acted = true 
+            elseif can_switch then
+                local step = light_auto.sequence[light_auto.seq_index]
+                if step then 
+                    local goal = step.goal or 1
+                    local all_in_sync = true
+                    for _, light_obj in ipairs(step.lights or {}) do
+                        if light_auto.states[light_obj.idx] ~= goal then all_in_sync = false break end
+                    end
+
+                    if all_in_sync then
+                        light_auto.seq_index = light_auto.seq_index + 1
+                        acted = true
+                    else
+                        for _, light_obj in ipairs(step.lights or {}) do
+                            set_light_state(light_obj, goal)
+                        end
+                        light_auto.seq_index = (light_auto.seq_index or 1) + 1
+                        light_auto.timer = tonumber(step.wait or cfg.row_delay) or 0
+                        acted = true 
+                    end
+                else
+                    light_auto.state = L_STATE.ACTIVE
+                    log_action("Seq Finished (ON)")
+                    acted = true
+                end
+            end
+        elseif light_auto.state == L_STATE.ACTIVE then
+            if not effective_occ then
+                light_auto.state = L_STATE.WAIT_OFF
+                light_auto.timer = tonumber(cfg.delay_off) or 0
+                log_action("Transition -> WAIT_OFF")
+                acted = true
+            end
+        elseif light_auto.state == L_STATE.WAIT_OFF then
+            if effective_occ then
+                light_auto.state = L_STATE.ACTIVE
+                log_action("Transition -> ACTIVE (Override/Reclaim)")
+                acted = true
+            elseif can_switch then
+                local target_lights = cfg.lights
+                if target_lights and #target_lights > 0 then
+                    light_auto.sequence = generate_light_sequence(cfg.mode_off, target_lights, 0)
+                    light_auto.seq_index = 1
+                    light_auto.timer = 0
+                    light_auto.state = L_STATE.LIGHTING_OFF
+                    acted = true
+                else
+                    light_auto.state = L_STATE.IDLE
+                    acted = true
+                end
+            end
+        elseif light_auto.state == L_STATE.LIGHTING_OFF then
+            if effective_occ then
+                light_auto.state = L_STATE.WAIT_ON
+                light_auto.timer = tonumber(cfg.delay_on) or 0
+                log_action("ABORT Seq (OFF) -> WAIT_ON")
+                acted = true 
+            elseif can_switch then
+                local step = light_auto.sequence[light_auto.seq_index]
+                if step then 
+                    local goal = step.goal or 0
+                    local all_in_sync = true
+                    for _, light_obj in ipairs(step.lights or {}) do
+                        if light_auto.states[light_obj.idx] ~= goal then all_in_sync = false break end
+                    end
+
+                    if all_in_sync then
+                        light_auto.seq_index = light_auto.seq_index + 1
+                        acted = true
+                    else
+                        for _, light_obj in ipairs(step.lights or {}) do
+                            set_light_state(light_obj, goal)
+                        end
+                        light_auto.seq_index = (light_auto.seq_index or 1) + 1
+                        light_auto.timer = tonumber(step.wait or cfg.row_delay) or 0
+                        acted = true 
+                    end
+                else
+                    light_auto.state = L_STATE.IDLE
+                    log_action("Seq Finished (OFF)")
+                    acted = true
+                end
+            end
+        end
+
+        
+        if not acted then break end 
+    end
+end
+
+local function run_spotlight_automation()
+    if needs_config_update then 
+        refresh_config() 
+        needs_config_update = false
+    end
+    local cfg = light_config_cache
+    
+    local effective_spot_enabled = cfg.spot_enabled
+    if cfg.spot_sync == 1 then
+        effective_spot_enabled = (light_auto.state == L_STATE.IDLE) and 1 or 0
+    end
+
+    for _, s in ipairs(cfg.spots) do
+        if has_hash_pair(s.p, s.n) then
+            set_named_on(s.p, s.n, effective_spot_enabled)
+        end
+    end
+
+    if effective_spot_enabled == 0 then return end
+
+    for i, s in ipairs(cfg.spots) do
+        if has_hash_pair(s.p, s.n) then
+            local mode = s.mode -- 0:H, 1:V
+            local from, to = s.h_from, s.h_to
+            local logic_type = LT.Horizontal
+            
+            if mode == 1 then
+                from, to = s.v_from, s.v_to
+                logic_type = LT.Vertical
+            end
+            
+            if from ~= to then
+                local delta = (to - from) % 360
+                if delta > 180 then delta = delta - 360 end
+                
+                local speed = math.max(0.1, s.speed)
+                local period = math.abs(delta) / speed
+                
+                if period > 0.01 then
+                    local t = (tick % (period * 2)) / period
+                    local pos = (t > 1) and (2 - t) or t
+                    local val = (from + (delta * pos)) % 360
+                    
+                    if batch_write_name then batch_write_name(s.p, s.n, logic_type, val)
+                    elseif batch_write then batch_write(s.p, logic_type, val) end
+                end
+            end
+        end
+    end
+end
+
+-- =============== UI Rendering ===============
+local function render_header()
+    local header = s:element({
+        id = "header_bg",
+        type = "panel",
+        rect = { unit = "px", x = 0, y = 0, w = W, h = 30 },
+        style = { bg = "#0D0D1A" }
+    })
+
+    s:element({
+        id = "line_left",
+        type = "line",
+        props = { x1 = 10, y1 = 16, x2 = 170, y2 = 16 },
+        style = { color = "#599100ff", thickness = 1 }
+    })
+
+    s:element({
+        id = "title",
+        type = "label",
+        rect = { unit = "px", x = 0, y = 6, w = W, h = 20 },
+        props = { text = "Light Control" },
+        style = { font_size = 14, color = "#599100ff", align = "center" }
+    })
+
+    s:element({
+        id = "line_right",
+        type = "line",
+        props = { x1 = 290, y1 = 16, x2 = W - 10, y2 = 16 },
+        style = { color = "#599100ff", thickness = 1 }
+    })
+end
+
+local function render_nav_tabs()
+    local tabs = { { id = "nav_main", text = "STATUS", view = "main" },
+            { id = "nav_settings", text = "SETTINGS", view = "settings" } }
+
+    local tab_w = math.floor((W - 10) / 2)
+    local tab_y = 40
+    for i, tab in ipairs(tabs) do
+        local is_active = (view == tab.view)
+        local tx = (i - 1) * tab_w + 10
+        s:element({
+            id = tab.id .. "_bg",
+            type = "panel",
+            rect = { unit = "px", x = tx, y = tab_y, w = tab_w - 5, h = 40 },
+            style = { bg = is_active and "#4C1D95" or "#1F2937", gradient = is_active and "#6D28D9" or "#374151" }
+        })
+        s:element({
+            id = tab.id,
+            type = "button",
+            rect = { unit = "px", x = tx + 1, y = tab_y + 1, w = tab_w - 7, h = 38 },
+            props = { text = tab.text },
+            style = { bg = "transparent", text = "#FFFFFF", font_size = 14, gradient = "#111827", gradient_dir = "vertical" },
+            on_click = function(playerName)
+                request_view(tab.view)
+            end
+        })
+    end
+end
+
+
+
+local function render_main_view()
+    refresh_config()
+    local cfg = light_config_cache
+    local content_y = 110
+    
+    local is_force_on = (cfg.global_mode == 1)
+    local is_force_off = (cfg.global_mode == 0)
+    local master_color = is_force_on and "#22C55E" or (is_force_off and "#EF4444" or "#F59E0B")
+    local master_label = is_force_on and "SYSTEM: ALWAYS ON" or (is_force_off and "SYSTEM: ALWAYS OFF" or "SYSTEM: ACTIVE (AUTO/TIMER)")
+    
+    s:element({
+        id = "btn_master_pwr_bg",
+        type = "panel",
+        rect = { unit = "px", x = 10, y = content_y, w = W - 20, h = 55 },
+        style = { bg = master_color, gradient = "#374151" }
+    })
+    s:element({
+        id = "btn_master_pwr",
+        type = "button",
+        rect = { unit = "px", x = 11, y = content_y + 1, w = W - 22, h = 53 },
+        props = { text = master_label },
+        style = { bg = "transparent", text = "#FFFFFF", font_size = 14, gradient = "#111827", gradient_dir = "vertical" },
+        on_click = function()
+            write(MEM_GLOBAL_MODE, (is_force_on) and 0 or 1)
+            render()
+        end
+    })
+
+    local row_y = content_y + 65
+    local btn_w = math.floor((W - 30) / 3)
+    
+    local has_sensor = (cfg.occ_p ~= 0 and cfg.occ_n ~= 0)
+    local has_any_spot = false
+    for _, s in ipairs(cfg.spots) do if s.p ~= 0 and s.n ~= 0 then has_any_spot = true break end end
+
+    local auto_label = has_sensor and "AUTO" or "NO SENSOR"
+    local auto_active = (cfg.global_mode == 2)
+    s:element({ id = "btn_m_auto_bg", type = "panel", rect = { unit = "px", x = 10, y = row_y, w = btn_w, h = 35 }, style = { bg = auto_active and "#06B6D4" or "#1E293B", gradient = auto_active and "#0891B2" or "#334155" } })
+    s:element({ id = "btn_m_auto", type = "button", rect = { unit = "px", x = 11, y = row_y + 1, w = btn_w - 2, h = 33 }, props = { text = auto_label }, style = { bg = "transparent", text = (has_sensor and (auto_active and "#FFFFFF" or "#64748B") or "#EF4444"), font_size = 10, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() if has_sensor then write(MEM_GLOBAL_MODE, 2); render() end end })
+    
+    local timer_active = (cfg.global_mode == 3)
+    s:element({ id = "btn_m_timer_bg", type = "panel", rect = { unit = "px", x = 15 + btn_w, y = row_y, w = btn_w, h = 35 }, style = { bg = timer_active and "#A855F7" or "#1E293B", gradient = timer_active and "#9333EA" or "#334155" } })
+    s:element({ id = "btn_m_timer", type = "button", rect = { unit = "px", x = 16 + btn_w, y = row_y + 1, w = btn_w - 2, h = 33 }, props = { text = "TIMER" }, style = { bg = "transparent", text = timer_active and "#FFFFFF" or "#64748B", font_size = 10, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() write(MEM_GLOBAL_MODE, 3); render() end })
+    
+    local spot_active = (cfg.spot_enabled == 1)
+    local spot_label = has_any_spot and ("SPOTS " .. (spot_active and "ON" or "OFF")) or "NO SPOTS"
+    if has_any_spot and cfg.spot_sync == 1 then spot_label = "Spots AUTO" end
+
+    s:element({ id = "btn_m_spots_bg", type = "panel", rect = { unit = "px", x = 20 + btn_w * 2, y = row_y, w = btn_w, h = 35 }, style = { bg = (has_any_spot and (spot_active and "#10B981" or "#1E293B") or "#1E293B"), gradient = (has_any_spot and (spot_active and "#059669" or "#334155") or "#334155") } })
+    s:element({ id = "btn_m_spots", type = "button", rect = { unit = "px", x = 21 + btn_w * 2, y = row_y + 1, w = btn_w - 2, h = 33 }, props = { text = spot_label }, style = { bg = "transparent", text = (has_any_spot and ((cfg.spot_sync == 1 or spot_active) and "#FFFFFF" or "#64748B") or "#EF4444"), font_size = 10, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() if has_any_spot and cfg.spot_sync == 0 then write(MEM_SPOT_ENABLED, spot_active and 0 or 1); render() end end })
+    
+
+    local status_text = ""
+    local error_text = ""
+    if not has_sensor and cfg.global_mode == 2 then error_text = "No Sensor for automode connected" end
+    
+    if cfg.global_mode == 0 then status_text = "Master Override: FORCE OFF"
+    elseif cfg.global_mode == 1 then status_text = "Master Override: FORCE ON"
+    elseif cfg.global_mode == 2 then status_text = has_sensor and "Status: Monitoring Sensors..." or "Status: Sensor Unconfigured"
+    elseif cfg.global_mode == 3 then
+        local now_sec = get_planetary_seconds()
+        if time_in_window(now_sec, cfg.timer_on, cfg.timer_off) then
+            status_text = "Timer: ON (until " .. seconds_to_hhmm(cfg.timer_off) .. ")"
+        else
+            status_text = "Timer: OFF (starts at " .. seconds_to_hhmm(cfg.timer_on) .. ")"
+        end
+    end
+    
+    s:element({
+        id = "status_info",
+        type = "label",
+        rect = { unit = "px", x = 10, y = row_y + 45, w = W - 20, h = 20 },
+        props = { text = status_text },
+        style = { font_size = 12, color = "#94A3B8", align = "center" }
+    })
+
+    if error_text ~= "" then
+        s:element({
+            id = "status_error",
+            type = "label",
+            rect = { unit = "px", x = 10, y = row_y + 60, w = W - 20, h = 20 },
+            props = { text = error_text },
+            style = { font_size = 9, color = "#EF4444", align = "center" }
+        })
+    end
+
+    if cfg.spot_sync == 1 then
+        s:element({
+            id = "status_sync_warn",
+            type = "label",
+            rect = { unit = "px", x = 10, y = row_y + 72, w = W - 20, h = 20 },
+            props = { text = "Spotlight manual control disabled - Spots in sequenced mode" },
+            style = { font_size = 8, color = "#F59E0B", align = "center" }
+        })
+    end
+end
+
+function update_main_view()
+    
+end
+
+
+
+local function render_settings_view()
+    refresh_config()
+    local tab_w = (W - 20) / 5
+    local tab_x, tab_y = 10, 85
+    local tabs = {
+        { id = "light_config", label = "Setup" },
+        { id = "spot_config",  label = "Spots" },
+        { id = "light1", label = "L 1-10" },
+        { id = "light2", label = "L 11-20" },
+        { id = "light3", label = "L 21-30" }
+    }
+
+    for i, tab in ipairs(tabs) do
+        local is_active = settings_active_tab == tab.id
+        s:element({
+            id = "set_tab_" .. tab.id .. "_bg",
+            type = "panel",
+            rect = { unit = "px", x = tab_x + (i - 1) * tab_w, y = tab_y, w = tab_w - 2, h = 25 },
+            style = { bg = is_active and "#4C1D95" or "#1F2937", gradient = is_active and "#6D28D9" or "#374151" }
+        })
+        s:element({
+            id = "set_tab_" .. tab.id,
+            type = "button",
+            rect = { unit = "px", x = tab_x + (i - 1) * tab_w + 1, y = tab_y + 1, w = tab_w - 4, h = 23 },
+            props = { text = tab.label },
+            style = { bg = "transparent", text = is_active and "#FFFFFF" or "#9CA3AF", font_size = 10, gradient = "#111827", gradient_dir = "vertical" },
+            on_click = function() 
+                settings_active_tab = tab.id
+                needs_config_update = true
+                render() 
+            end
+        })
+    end
+
+    local content_y = tab_y + 35
+    local panel_w, panel_h = math.max(10, W - 20), math.max(10, H - content_y - 25)
+    s:element({
+        id = "settings_content_panel",
+        type = "panel",
+        rect = { unit = "px", x = 10, y = content_y, w = panel_w, h = panel_h },
+        style = { bg = "#0F172A" }
+    })
+
+    local function write_selected_device(idx, candidates, mem_prefab, mem_namehash)
+        if not candidates then return end
+        local picked = (tonumber(idx) or 0) > 0 and candidates[tonumber(idx)]
+        write(mem_prefab, picked and tonumber(picked.prefab_hash) or 0)
+        write(mem_namehash, picked and tonumber(picked.name_hash) or 0)
+    end
+
+    local function selected_index_from_saved(candidates, mem_prefab, mem_namehash)
+        if not candidates then return 0 end
+        local sp, sn = tonumber(read(mem_prefab)) or 0, tonumber(read(mem_namehash)) or 0
+        if sp == 0 or sn == 0 then return 0 end
+        for i, dev in ipairs(candidates) do
+            if (tonumber(dev.prefab_hash) or 0) == sp and (tonumber(dev.name_hash) or 0) == sn then return i end
+        end
+        return 0
+    end
+
+    if settings_active_tab == "light1" or settings_active_tab == "light2" or settings_active_tab == "light3" then
+        local start_idx = (settings_active_tab == "light1") and 1 or ((settings_active_tab == "light2") and 11 or 21)
+        local label_x, dropdown_x, dropdown_w, row_h, y_start = 20, 130, 230, 24, content_y + 20
+        for i = start_idx, start_idx + 9 do
+            local row_y, key = y_start + (i - start_idx) * row_h, "light" .. i
+            local mem_p, data = MEM_LIGHT_BASE + (i - 1) * 2, cached_light_dropdowns[i]
+            s:element({ id = "set_light_L" .. i, type = "label", rect = { unit = "px", x = label_x, y = row_y + 3, w = 120, h = 16 }, props = { text = "Light " .. i }, style = { font_size = 9, color = "#94A3B8" } })
+            s:element({
+                id = "set_light_D" .. i,
+                type = "select",
+                rect = { unit = "px", x = dropdown_x, y = row_y, w = dropdown_w, h = 18 },
+                style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"},
+                props = { options = table.concat((data or {opts={"Select"}}).opts, "|"), selected = math.min(#(data and data.opts or {0})-1, selected_index_from_saved(data and data.cands, mem_p, mem_p + 1)), open = settings_dropdown_open[key] },
+                on_toggle = function() settings_dropdown_open[key] = (settings_dropdown_open[key] == "true") and "false" or "true"; render() end,
+                on_change = function(idx) write_selected_device(idx, data and data.cands, mem_p, mem_p + 1); settings_dropdown_open[key] = "false"; render() end
+            })
+        end
+
+    elseif settings_active_tab == "light_config" then
+        local label_x, input_x, input_w, row_h, y_start = 20, 160, 60, 28, content_y + 5
+        local config_fields = {
+            { id = "light_delay_on",  label = "Delay On (ticks)",  mem = MEM_LIGHT_DELAY_ON },
+            { id = "light_delay_off", label = "Delay Off (ticks)", mem = MEM_LIGHT_DELAY_OFF },
+            { id = "light_row_delay", label = "Row Delay (ticks)", mem = MEM_LIGHT_ROW_DELAY },
+        }
+        for i, field in ipairs(config_fields) do
+            local ry = y_start + (i - 1) * row_h
+            s:element({ id = field.id .. "_l", type = "label", rect = { unit = "px", x = label_x, y = ry + 3, w = 130, h = 18 }, props = { text = field.label }, style = { font_size = 10, color = "#94A3B8" } })
+            s:element({ id = field.id .. "_i", type = "textinput", rect = { unit = "px", x = input_x, y = ry, w = input_w, h = 20 }, props = { value = tostring(read(field.mem)) }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"}, on_change = function(v) write(field.mem, math.min(600, tonumber(v) or 0)); needs_config_update = true; render() end })
+        end
+
+        local mode_options = { "Random", "Ascending", "Descending", "Out to In", "In to Out", "Alternating", "Zig-Zag", "Block", "Stutter Asc", "Stutter Desc" }
+        local mode_on_y = y_start + (3 * row_h) + 3
+        s:element({ id = "cfg_mode_on_l", type = "label", rect = { unit = "px", x = label_x, y = mode_on_y + 4, w = 130, h = 18 }, props = { text = "On Mode" }, style = { font_size = 10, color = "#94A3B8" } })
+        s:element({
+            id = "cfg_mode_on_d",
+            type = "select",
+            rect = { unit = "px", x = input_x, y = mode_on_y, w = 150, h = 20 },
+            style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"},
+            props = { options = table.concat(mode_options, "|"), selected = math.min(9, math.max(0, tonumber(read(MEM_LIGHT_MODE_ON)) or 0)), open = settings_dropdown_open.mode_on },
+            on_toggle = function() settings_dropdown_open.mode_on = (settings_dropdown_open.mode_on == "true") and "false" or "true"; render() end,
+            on_change = function(idx) write(MEM_LIGHT_MODE_ON, idx); settings_dropdown_open.mode_on = "false"; render() end
+        })
+
+        local mode_off_y = mode_on_y + row_h
+        s:element({ id = "cfg_mode_off_l", type = "label", rect = { unit = "px", x = label_x, y = mode_off_y + 4, w = 130, h = 18 }, props = { text = "Off Mode" }, style = { font_size = 10, color = "#94A3B8" } })
+        s:element({
+            id = "cfg_mode_off_d",
+            type = "select",
+            rect = { unit = "px", x = input_x, y = mode_off_y, w = 150, h = 20 },
+            style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"},
+            props = { options = table.concat(mode_options, "|"), selected = math.min(9, math.max(0, tonumber(read(MEM_LIGHT_MODE_OFF)) or 0)), open = settings_dropdown_open.mode_off },
+            on_toggle = function() settings_dropdown_open.mode_off = (settings_dropdown_open.mode_off == "true") and "false" or "true"; render() end,
+            on_change = function(idx) write(MEM_LIGHT_MODE_OFF, idx); settings_dropdown_open.mode_off = "false"; render() end
+        })
+
+        local occ_y = mode_off_y + row_h + 2
+        s:element({ id = "cfg_occ_l", type = "label", rect = { unit = "px", x = label_x, y = occ_y + 4, w = 130, h = 18 }, props = { text = "Occupancy Sensor" }, style = { font_size = 10, color = "#10B981" } })
+        s:element({ id = "occ_d", type = "select", rect = { unit = "px", x = input_x, y = occ_y, w = 250, h = 20 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"}, props = { options = table.concat((cached_occ_dropdowns or {opts={"Select"}}).opts, "|"), selected = math.min(#(cached_occ_dropdowns and cached_occ_dropdowns.opts or {0})-1, selected_index_from_saved(cached_occ_dropdowns and cached_occ_dropdowns.cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH)), open = settings_dropdown_open.occupancy }, on_toggle = function() settings_dropdown_open.occupancy = (settings_dropdown_open.occupancy == "true") and "false" or "true"; render() end, on_change = function(idx) write_selected_device(idx, cached_occ_dropdowns and cached_occ_dropdowns.cands, MEM_OCCUPANCY_PREFAB, MEM_OCCUPANCY_NAMEHASH); settings_dropdown_open.occupancy = "false"; needs_config_update = true; render() end })
+
+        local on_y = occ_y + row_h + 2
+        s:element({ id = "tl_on", type = "label", rect = { unit = "px", x = label_x, y = on_y + 3, w = 130, h = 18 }, props = { text = "ON Time: " .. seconds_to_hhmm(read(MEM_TIMER_ON_SEC)) }, style = { font_size = 10, color = "#93C5FD" } })
+        local function adj_t(slot, d) write(slot, adjust_seconds_wrapped(read(slot), d)); needs_config_update = true; render() end
+
+        s:element({ id = "tb_on_hp_bg", type = "panel", rect = { unit = "px", x = 160, y = on_y, w = 25, h = 18 }, style = { bg = "#065F46", gradient = "#047857" } })
+        s:element({ id = "tb_on_hp", type = "button", rect = { unit = "px", x = 161, y = on_y + 1, w = 23, h = 16 }, props = { text = "+H" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_ON_SEC, 3600) end })
+        
+        s:element({ id = "tb_on_hm_bg", type = "panel", rect = { unit = "px", x = 188, y = on_y, w = 25, h = 18 }, style = { bg = "#7F1D1D", gradient = "#991B1B" } })
+        s:element({ id = "tb_on_hm", type = "button", rect = { unit = "px", x = 189, y = on_y + 1, w = 23, h = 16 }, props = { text = "-H" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_ON_SEC, -3600) end })
+        
+        s:element({ id = "tb_on_mp_bg", type = "panel", rect = { unit = "px", x = 216, y = on_y, w = 25, h = 18 }, style = { bg = "#065F46", gradient = "#047857" } })
+        s:element({ id = "tb_on_mp", type = "button", rect = { unit = "px", x = 217, y = on_y + 1, w = 23, h = 16 }, props = { text = "+M" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_ON_SEC, 60) end })
+        
+        s:element({ id = "tb_on_mm_bg", type = "panel", rect = { unit = "px", x = 244, y = on_y, w = 25, h = 18 }, style = { bg = "#7F1D1D", gradient = "#991B1B" } })
+        s:element({ id = "tb_on_mm", type = "button", rect = { unit = "px", x = 245, y = on_y + 1, w = 23, h = 16 }, props = { text = "-M" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_ON_SEC, -60) end })
+
+        local off_y = on_y + row_h
+        s:element({ id = "tl_off", type = "label", rect = { unit = "px", x = label_x, y = off_y + 3, w = 130, h = 18 }, props = { text = "OFF Time: " .. seconds_to_hhmm(read(MEM_TIMER_OFF_SEC)) }, style = { font_size = 10, color = "#F87171" } })
+
+        s:element({ id = "tb_off_hp_bg", type = "panel", rect = { unit = "px", x = 160, y = off_y, w = 25, h = 18 }, style = { bg = "#065F46", gradient = "#047857" } })
+        s:element({ id = "tb_off_hp", type = "button", rect = { unit = "px", x = 161, y = off_y + 1, w = 23, h = 16 }, props = { text = "+H" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_OFF_SEC, 3600) end })
+        
+        s:element({ id = "tb_off_hm_bg", type = "panel", rect = { unit = "px", x = 188, y = off_y, w = 25, h = 18 }, style = { bg = "#7F1D1D", gradient = "#991B1B" } })
+        s:element({ id = "tb_off_hm", type = "button", rect = { unit = "px", x = 189, y = off_y + 1, w = 23, h = 16 }, props = { text = "-H" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_OFF_SEC, -3600) end })
+        
+        s:element({ id = "tb_off_mp_bg", type = "panel", rect = { unit = "px", x = 216, y = off_y, w = 25, h = 18 }, style = { bg = "#065F46", gradient = "#047857" } })
+        s:element({ id = "tb_off_mp", type = "button", rect = { unit = "px", x = 217, y = off_y + 1, w = 23, h = 16 }, props = { text = "+M" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_OFF_SEC, 60) end })
+        
+        s:element({ id = "tb_off_mm_bg", type = "panel", rect = { unit = "px", x = 244, y = off_y, w = 25, h = 18 }, style = { bg = "#7F1D1D", gradient = "#991B1B" } })
+        s:element({ id = "tb_off_mm", type = "button", rect = { unit = "px", x = 245, y = off_y + 1, w = 23, h = 16 }, props = { text = "-M" }, style = { bg = "transparent", text = "#FFFFFF", font_size = 8, gradient = "#111827", gradient_dir = "vertical" }, on_click = function() adj_t(MEM_TIMER_OFF_SEC, -60) end })
+
+        local sync_y = off_y + row_h + 2
+        s:element({ id = "tl_sync", type = "label", rect = { unit = "px", x = label_x, y = sync_y + 4, w = 130, h = 18 }, props = { text = "Spotlight Linkage" }, style = { font_size = 10, color = "#A855F7" } })
+        s:element({ 
+            id = "tb_sync_d", 
+            type = "select", 
+            rect = { unit = "px", x = 160, y = sync_y, w = 150, h = 20 }, 
+            style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"},
+            props = { options = "Independent|Sequenced", selected = math.min(1, math.max(0, tonumber(read(MEM_SPOT_SYNC_MODE)) or 0)), open = settings_dropdown_open.spot_sync }, 
+            on_toggle = function() settings_dropdown_open.spot_sync = (settings_dropdown_open.spot_sync == "true") and "false" or "true"; render() end, 
+            on_change = function(idx) write(MEM_SPOT_SYNC_MODE, idx); settings_dropdown_open.spot_sync = "false"; needs_config_update = true; render() end 
+        })
+
+        local offset_y = sync_y + row_h + 2
+        s:element({ id = "tl_offset", type = "label", rect = { unit = "px", x = label_x, y = offset_y + 4, w = 130, h = 18 }, props = { text = "Time Offset (Planet)" }, style = { font_size = 10, color = "#F59E0B" } })
+        s:element({ id = "si_offset", type = "textinput", rect = { unit = "px", x = input_x, y = offset_y, w = 55, h = 20 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical"}, props = { value = tostring(read(MEM_TIME_OFFSET_H)) }, on_change = function(v) write(MEM_TIME_OFFSET_H, tonumber(v) or 0); needs_config_update = true; render() end })
+        s:element({ id = "tl_offset_h", type = "label", rect = { unit = "px", x = input_x + 65, y = offset_y + 4, w = 100, h = 18 }, props = { text = "Hours" }, style = { font_size = 10, color = "#64748B" } })
+    elseif settings_active_tab == "spot_config" then
+        local label_x, dropdown_x, row_h, y_start = 20, 130, 30, content_y + 15
+        for i = 1, 2 do
+            local base_y = y_start + (i - 1) * (row_h * 5.2)
+            local mem_p = (i == 1) and MEM_SPOT1_P or MEM_SPOT2_P
+            local mem_mode = (i == 1) and MEM_SPOT1_MODE or MEM_SPOT2_MODE
+            local mem_h_f = (i == 1) and MEM_SPOT1_H_FROM or MEM_SPOT2_H_FROM
+            local mem_v_f = (i == 1) and MEM_SPOT1_V_FROM or MEM_SPOT2_V_FROM
+            local key = "spot" .. i
+            local current_mode = read(mem_mode)
+
+            s:element({ id = "set_spot_L" .. i, type = "label", rect = { unit = "px", x = label_x, y = base_y + 3, w = 120, h = 16 }, props = { text = "Spotlight " .. i }, style = { font_size = 10, color = "#FFFFFF" } })
+            s:element({ 
+                id = "set_spot_D" .. i, 
+                type = "select", 
+                rect = { unit = "px", x = dropdown_x, y = base_y, w = 230, h = 22 }, 
+                style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" },
+                props = { options = table.concat((cached_spot_dropdowns or {opts={"Select"}}).opts, "|"), selected = math.min(#(cached_spot_dropdowns and cached_spot_dropdowns.opts or {0})-1, selected_index_from_saved(cached_spot_dropdowns and cached_spot_dropdowns.cands, mem_p, mem_p + 1)), open = settings_dropdown_open[key] },
+                on_toggle = function() settings_dropdown_open[key] = (settings_dropdown_open[key] == "true") and "false" or "true"; render() end,
+                on_change = function(idx) write_selected_device(idx, cached_spot_dropdowns and cached_spot_dropdowns.cands, mem_p, mem_p + 1); settings_dropdown_open[key] = "false"; needs_config_update = true; render() end 
+            })
+
+            s:element({ id = "set_spot_M_L" .. i, type = "label", rect = { unit = "px", x = label_x + 10, y = base_y + row_h + 3, w = 100, h = 20 }, props = { text = "Movement Mode" }, style = { font_size = 10, color = "#94A3B8" } })
+            s:element({
+                id = "set_spot_M_D" .. i,
+                type = "select",
+                rect = { unit = "px", x = dropdown_x, y = base_y + row_h, w = 120, h = 22 },
+                style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" },
+                props = { options = "Horizontal|Vertical", selected = math.min(1, math.max(0, tonumber(current_mode) or 0)), open = settings_dropdown_open[key.."m"] },
+                on_toggle = function() settings_dropdown_open[key.."m"] = (settings_dropdown_open[key.."m"] == "true") and "false" or "true"; render() end,
+                on_change = function(idx) write(mem_mode, idx); settings_dropdown_open[key.."m"] = "false"; render() end
+            })
+
+            local h_y, v_y = base_y + (row_h * 2), base_y + (row_h * 3)
+            s:element({ id = "sl_h_l"..i, type = "label", rect = { unit = "px", x = label_x + 10, y = h_y + 3, w = 100, h = 20 }, props = { text = "Horizontal (Fr/To)" }, style = { font_size = 10, color = "#94A3B8" } })
+            s:element({ id = "si_h_f"..i, type = "textinput", rect = { unit = "px", x = dropdown_x, y = h_y, w = 55, h = 22 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" }, props = { value = tostring(read(mem_h_f)) }, on_change = function(v) write(mem_h_f, tonumber(v) or 0); needs_config_update = true; render() end })
+            s:element({ id = "si_h_t"..i, type = "textinput", rect = { unit = "px", x = dropdown_x + 60, y = h_y, w = 55, h = 22 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" }, props = { value = tostring(read(mem_h_f + 1)) }, on_change = function(v) write(mem_h_f + 1, tonumber(v) or 0); needs_config_update = true; render() end })
+ 
+            s:element({ id = "sl_v_l"..i, type = "label", rect = { unit = "px", x = label_x + 10, y = v_y + 3, w = 100, h = 20 }, props = { text = "Vertical (Fr/To)" }, style = { font_size = 10, color = "#94A3B8" } })
+            s:element({ id = "si_v_f"..i, type = "textinput", rect = { unit = "px", x = dropdown_x, y = v_y, w = 55, h = 22 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" }, props = { value = tostring(read(mem_v_f)) }, on_change = function(v) write(mem_v_f, tonumber(v) or 0); needs_config_update = true; render() end })
+            s:element({ id = "si_v_t"..i, type = "textinput", rect = { unit = "px", x = dropdown_x + 60, y = v_y, w = 55, h = 22 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" }, props = { value = tostring(read(mem_v_f + 1)) }, on_change = function(v) write(mem_v_f + 1, tonumber(v) or 0); needs_config_update = true; render() end })
+            
+            local speed_y = base_y + (row_h * 4)
+            local mem_speed = (i == 1) and MEM_SPOT1_SPEED or MEM_SPOT2_SPEED
+            s:element({ id = "sl_sp_l"..i, type = "label", rect = { unit = "px", x = label_x + 10, y = speed_y + 3, w = 100, h = 20 }, props = { text = "Move Speed" }, style = { font_size = 10, color = "#10B981" } })
+            s:element({ id = "si_sp_i"..i, type = "textinput", rect = { unit = "px", x = dropdown_x, y = speed_y, w = 55, h = 22 }, style = { bg = "#171c4b98", gradient = "#111827", gradient_dir = "vertical" }, props = { value = tostring(read(mem_speed)) }, on_change = function(v) write(mem_speed, tonumber(v) or 1); needs_config_update = true; render() end })
+        end
+    end
+end
+
+
+local function render_footer()
+    local right_x = 0
+    local content_y = 437
+    s:element({
+        id = "footer_panel",
+        type = "panel",
+        rect = { unit = "px", x = right_x, y = content_y, w = 450, h = 20 },
+        style = { bg = "#0D0D1A" }
+    })
+    remember_ui_handle(view, "footer_left", s:element({
+        id = "footer_left",
+        type = "label",
+        rect = { unit = "px", x = right_x + 20, y = content_y, w = 130, h = 20 },
+        props = { text = string.format("Tick %.0f | ELAPSED %dh %02dm", elapsed, gtH, gtM) },
+        style = { font_size = 8, color = "#94A3B8", align = "left" }
+    }))
+    remember_ui_handle(view, "footer_right", s:element({
+        id = "footer_right",
+        type = "label",
+        rect = { unit = "px", x = right_x + 370, y = content_y, w = 200, h = 20 },
+        props = { text = "Current Time: " .. currenttime},
+        style = { font_size = 8, color = "#94A3B8", align = "left" }
+    }))
+end
+
+function update_footer()
+    set_ui_props(view, "footer_left", { text = string.format("Tick %.0f | ELAPSED %dh %02dm", elapsed, gtH, gtM) })
+    set_ui_props(view, "footer_right", { text = "Current Time: " .. currenttime })
+end
+
+-- =============== Render UI ===============
+function render()
+    local desired = view or "main"
+    if surfaces[desired] == nil then
+        desired = "main"
+    end
+    s = surfaces[desired]
+
+    s:clear()
+
+    s:element({
+        id = "bg",
+        type = "panel",
+        rect = { unit = "px", x = 0, y = 0, w = W, h = H },
+        style = { bg = "#0D0D1A" }
+    })
+    render_header()
+    render_nav_tabs()
+
+    if view == "main" then
+        render_main_view()
+    elseif view == "settings" then
+        render_settings_view()
+    end
+    render_footer()
+    s:commit()
+end
+
+function set_view(name)
+    local desired = name or "main"
+    if surfaces[desired] == nil then
+        desired = "main"
+    end
+    
+    if desired == "settings" then
+        refresh_device_cache()
+    end
+
+    local previous = view
+    view = desired
+    s = surfaces[desired]
+    ss.ui.activate(desired)
+    if previous ~= view then
+        log_action("[DEBUG] View: " .. view)
+    end
+    render()
+end
+
+log_action("LC - Light Control: Boot finished")
+refresh_device_cache()
+refresh_config()
+set_view(view)
+
+-- ==================== Loop ====================
+while true do
+    tick = tick + 1
+    elapsed = elapsed + 1
+
+    run_light_automation()
+    run_spotlight_automation()
+
+    if tick % 8 == 0 then
+        currenttime = seconds_to_hhmm(get_planetary_seconds())
+        update_footer()
+    end
+
+    ic.yield()
+end
